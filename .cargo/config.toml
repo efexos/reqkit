@@ -1,0 +1,30 @@
+# Cross-compilation targets for NTUI
+# Build for specific target: cargo build --target <target>
+
+[build]
+# Default to native target
+# Uncomment one of the below to change default target
+# target = "x86_64-unknown-linux-gnu"
+# target = "x86_64-pc-windows-msvc"
+
+# Install targets with:
+# rustup target add x86_64-unknown-linux-gnu
+# rustup target add x86_64-pc-windows-msvc
+# rustup target add aarch64-unknown-linux-gnu
+# rustup target add aarch64-apple-darwin
+
+[target.x86_64-unknown-linux-gnu]
+# For Linux cross-compilation from macOS, you may need:
+# brew install FiloSottile/musl-cross/musl-cross
+# Or use cross: cargo install cross
+
+[target.x86_64-pc-windows-msvc]
+# For Windows cross-compilation
+
+[target.aarch64-unknown-linux-gnu]
+# For ARM64 Linux (e.g., Raspberry Pi, AWS Graviton)
+
+[profile.release]
+strip = true
+opt-level = 3
+lto = true
