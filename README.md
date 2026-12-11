@@ -27,7 +27,7 @@ Add `reqkit` (and `tokio`) to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-reqkit = "0.1.3"
+reqkit = "0.1.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
