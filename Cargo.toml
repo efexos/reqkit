@@ -1,6 +1,6 @@
 [package]
 name = "reqkit"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Production-focused client-side HTTP requester (hyper + rustls): HTTPS-only, pooling, timeouts, body caps, gzip/deflate/br decoding."
@@ -30,7 +30,7 @@ hyper-util = "0.1.22"
 
 # TLS / HTTPS
 hyper-rustls = { version = "0.27.10", features = ["http2"] }
-rustls = { version = "0.23.48", features = ["aws_lc_rs"] }
+rustls = { version = "0.23.49", features = ["aws_lc_rs"] }
 rustls-platform-verifier = "0.7.1"
 
 # decoding
@@ -38,7 +38,7 @@ brotli = "9.1.5"
 flate2 = "1.1.11"
 
 # async
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
 
 # error
 thiserror = "2.0.21"
