@@ -1,9 +1,16 @@
-use crate::{decode_content, header, Bytes, HeaderMap, HttpClient, HttpError, Method};
+use crate::{Bytes, HeaderMap, HttpClient, HttpError, Method};
+#[cfg(any(feature = "json", feature = "form"))]
+use crate::header;
 
-use serde::{de::DeserializeOwned, Serialize};
+#[cfg(any(feature = "json", feature = "json5"))]
+use serde::de::DeserializeOwned;
+#[cfg(any(feature = "json", feature = "form"))]
+use serde::Serialize;
 
+#[cfg(feature = "form")]
 pub use serde_urlencoded;
 
+#[cfg(feature = "json")]
 fn body_snippet(body: &[u8]) -> String {
     const MAX: usize = 512;
     let s = String::from_utf8_lossy(&body[..body.len().min(MAX)]);
@@ -14,8 +21,8 @@ fn body_snippet(body: &[u8]) -> String {
 ///
 /// Use:
 /// - [`HttpRequest::empty`] for no-body requests
-/// - [`HttpRequest::json`] for JSON bodies (feature: `json`)
-/// - [`HttpRequest::form_urlencoded`] for form bodies (feature: `form`)
+/// - `HttpRequest::json` for JSON bodies (feature: `json`)
+/// - `HttpRequest::form_urlencoded` for form bodies (feature: `form`)
 #[derive(Debug)]
 pub struct HttpRequest<'a> {
     pub method: Method,
@@ -98,7 +105,7 @@ impl HttpClient {
             .await
     }
 
-    /// Send and return decoded body bytes (`gzip`/`deflate`/`br`).
+    /// Send and return decoded body bytes (`gzip`/`deflate`/`br` depending on enabled features).
     ///
     /// Decoded output is capped to the same configured max body size.
     pub async fn send_bytes_decoded(
@@ -107,12 +114,12 @@ impl HttpClient {
     ) -> Result<(u16, HeaderMap, Bytes), HttpError> {
         let (status, mut headers, body) = self.send(req).await?;
 
-        let decoded = decode_content(&headers, body, self.max_body_bytes).await?;
+        let decoded = crate::decode_content(&headers, body, self.max_body_bytes).await?;
 
         // If we decoded, returned body is identity-encoded.
-        headers.remove(header::CONTENT_ENCODING);
-        headers.remove(header::CONTENT_LENGTH);
-        headers.remove(header::TRANSFER_ENCODING);
+        headers.remove(crate::header::CONTENT_ENCODING);
+        headers.remove(crate::header::CONTENT_LENGTH);
+        headers.remove(crate::header::TRANSFER_ENCODING);
 
         Ok((status, headers, decoded))
     }
@@ -167,10 +174,8 @@ impl HttpClient {
         let (status, headers, body) = self.send_bytes_decoded(req).await?;
         let s = std::str::from_utf8(&body)
             .map_err(|e| HttpError::Decode(format!("response not utf-8: {e}; status={status}")))?;
-        let v: serde_json::Value =
-            json5::from_str(s).map_err(|e| HttpError::Json5(format!("{e}; status={status}")))?;
         let parsed =
-            serde_json::from_value::<T>(v).map_err(|e| HttpError::Decode(e.to_string()))?;
+            json5::from_str::<T>(s).map_err(|e| HttpError::Json5(format!("{e}; status={status}")))?;
         Ok((status, headers, parsed))
     }
 
@@ -188,10 +193,8 @@ impl HttpClient {
         }
         let s = std::str::from_utf8(&body)
             .map_err(|e| HttpError::Decode(format!("response not utf-8: {e}; status={status}")))?;
-        let v: serde_json::Value =
-            json5::from_str(s).map_err(|e| HttpError::Json5(format!("{e}; status={status}")))?;
         let parsed =
-            serde_json::from_value::<T>(v).map_err(|e| HttpError::Decode(e.to_string()))?;
+            json5::from_str::<T>(s).map_err(|e| HttpError::Json5(format!("{e}; status={status}")))?;
         Ok((headers, parsed))
     }
 }

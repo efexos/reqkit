@@ -33,8 +33,10 @@
 //!
 //! ## Feature flags
 //! - `json` (default): enables JSON request bodies and JSON decode helpers
-//! - `json5`: enables JSON5 decode helpers
 //! - `form` (default): enables x-www-form-urlencoded request bodies
+//! - `gzip` (default): enables `gzip` and `deflate` content decoding
+//! - `brotli` (default): enables `br` (Brotli) content decoding
+//! - `json5`: enables JSON5 decode helpers
 //!
 //! ## Notes
 //! - `HttpClient` is scoped to a single `host` and constructs `https://{host}{path}` URIs.
@@ -63,66 +65,108 @@ use hyper::{body::Incoming, Request, Response};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
+use std::error::Error;
+use std::fmt;
 use std::time::Duration;
-use thiserror::Error;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 /// Errors returned by reqkit.
 ///
 /// The variants aim to be useful both for logging and for application-level matching.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum HttpError {
     /// Invalid URI construction (typically a bad host or path).
-    #[error("invalid uri: {0}")]
     InvalidUri(String),
 
     /// Returned by `send_*_ok` helpers for non-2xx responses.
-    #[error("http status: {0}")]
     Status(u16),
 
     /// IO timeout (covers request + full body download).
-    #[error("timeout")]
     Timeout,
 
     /// Response body exceeded configured cap.
-    #[error("response body too large (limit {limit_bytes} bytes)")]
-    BodyTooLarge { limit_bytes: usize },
+    BodyTooLarge {
+        /// Maximum permitted body size in bytes.
+        limit_bytes: usize,
+    },
 
     /// Content decoding failed (gzip/deflate/br).
-    #[error("content decode failed: {0}")]
     DecodeBody(String),
 
     /// JSON parsing error (feature: `json`).
-    #[error("json parse error: {0}")]
     Json(String),
 
     /// JSON5 parsing error (feature: `json5`).
-    #[error("json5 parse error: {0}")]
     Json5(String),
 
     /// Typed decoding error (serde mapping or related).
-    #[error("typed decode error: {0}")]
     Decode(String),
 
     /// x-www-form-urlencoded encoding error (feature: `form`).
-    #[error("urlencoded encode error: {0}")]
     UrlEncoded(String),
 
     /// Hyper-util legacy client error.
-    #[error("http client error: {0}")]
-    Client(#[from] hyper_util::client::legacy::Error),
+    Client(hyper_util::client::legacy::Error),
 
     /// Hyper protocol error.
-    #[error("hyper error: {0}")]
-    Hyper(#[from] hyper::Error),
+    Hyper(hyper::Error),
 
     /// IO error.
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
 
     /// TLS configuration / verifier error.
-    #[error("tls error: {0}")]
     Tls(String),
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUri(msg) => write!(f, "invalid uri: {msg}"),
+            Self::Status(code) => write!(f, "http status: {code}"),
+            Self::Timeout => f.write_str("timeout"),
+            Self::BodyTooLarge { limit_bytes } => {
+                write!(f, "response body too large (limit {limit_bytes} bytes)")
+            }
+            Self::DecodeBody(msg) => write!(f, "content decode failed: {msg}"),
+            Self::Json(msg) => write!(f, "json parse error: {msg}"),
+            Self::Json5(msg) => write!(f, "json5 parse error: {msg}"),
+            Self::Decode(msg) => write!(f, "typed decode error: {msg}"),
+            Self::UrlEncoded(msg) => write!(f, "urlencoded encode error: {msg}"),
+            Self::Client(err) => write!(f, "http client error: {err}"),
+            Self::Hyper(err) => write!(f, "hyper error: {err}"),
+            Self::Io(err) => write!(f, "io error: {err}"),
+            Self::Tls(msg) => write!(f, "tls error: {msg}"),
+        }
+    }
+}
+
+impl Error for HttpError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Client(err) => Some(err),
+            Self::Hyper(err) => Some(err),
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<hyper_util::client::legacy::Error> for HttpError {
+    fn from(err: hyper_util::client::legacy::Error) -> Self {
+        Self::Client(err)
+    }
+}
+
+impl From<hyper::Error> for HttpError {
+    fn from(err: hyper::Error) -> Self {
+        Self::Hyper(err)
+    }
+}
+
+impl From<std::io::Error> for HttpError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
 }
 
 /// An HTTPS-only, host-scoped client capable of making requests with pooling, timeouts and body caps.
@@ -222,11 +266,10 @@ impl HttpClient {
     ) -> Result<(u16, HeaderMap, Bytes), HttpError> {
         let uri = self.uri(path_and_query)?;
 
-        if !headers.contains_key(header::ACCEPT_ENCODING) {
-            headers.insert(
-                header::ACCEPT_ENCODING,
-                HeaderValue::from_static("gzip, deflate, br"),
-            );
+        if !headers.contains_key(header::ACCEPT_ENCODING)
+            && let Some(enc) = default_accept_encoding()
+        {
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(enc));
         }
 
         if !headers.contains_key(header::USER_AGENT) {
@@ -244,6 +287,8 @@ impl HttpClient {
             headers: HeaderMap,
             body: Bytes,
         ) -> Result<(u16, HeaderMap, Bytes), HttpError> {
+            let deadline = Instant::now() + io_timeout;
+
             let mut builder = Request::builder().method(method).uri(uri);
             {
                 let h = builder.headers_mut().expect("builder headers");
@@ -254,7 +299,7 @@ impl HttpClient {
                 .body(Full::new(body))
                 .map_err(|e| HttpError::InvalidUri(e.to_string()))?;
 
-            let resp: Response<Incoming> = match timeout(io_timeout, client.request(req)).await {
+            let resp: Response<Incoming> = match timeout_at(deadline, client.request(req)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => return Err(HttpError::Client(e)),
                 Err(_) => return Err(HttpError::Timeout),
@@ -263,7 +308,7 @@ impl HttpClient {
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
 
-            let bytes = collect_limited(resp.into_body(), io_timeout, max_body_bytes).await?;
+            let bytes = collect_limited(resp.into_body(), deadline, max_body_bytes).await?;
             Ok((status, headers, bytes))
         }
 
@@ -280,12 +325,21 @@ impl HttpClient {
     }
 }
 
+fn default_accept_encoding() -> Option<&'static str> {
+    match (cfg!(feature = "gzip"), cfg!(feature = "brotli")) {
+        (true, true) => Some("gzip, deflate, br"),
+        (true, false) => Some("gzip, deflate"),
+        (false, true) => Some("br"),
+        (false, false) => None,
+    }
+}
+
 /// Collect an Incoming body into `Bytes` with an upper bound.
 ///
-/// Timeout covers full body download.
+/// Deadline covers request + full body download.
 async fn collect_limited(
     mut body: Incoming,
-    io_timeout: Duration,
+    deadline: Instant,
     max: usize,
 ) -> Result<Bytes, HttpError> {
     let fut = async move {
@@ -302,7 +356,7 @@ async fn collect_limited(
         Ok::<Bytes, HttpError>(out.freeze())
     };
 
-    match timeout(io_timeout, fut).await {
+    match timeout_at(deadline, fut).await {
         Ok(r) => r,
         Err(_) => Err(HttpError::Timeout),
     }
@@ -310,7 +364,7 @@ async fn collect_limited(
 
 /// Decode the response bytes according to `Content-Encoding`.
 ///
-/// Supports: `gzip`, `deflate`, `br` (Brotli).
+/// Supports: `gzip` / `deflate` (feature: `gzip`) and `br` (feature: `brotli`).
 ///
 /// Safety:
 /// - Caps the decoded output to `max_out`
@@ -337,41 +391,57 @@ pub async fn decode_content(
         return Ok(body);
     }
 
-    let body_vec = body.to_vec();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut cur = body_vec;
+    #[cfg(not(any(feature = "gzip", feature = "brotli")))]
+    {
+        let _ = max_out;
+        Err(HttpError::DecodeBody(format!(
+            "unsupported content-encoding: {}",
+            encs[0]
+        )))
+    }
 
-        for enc in encs.into_iter().rev() {
-            cur = match enc.as_str() {
-                "gzip" => decode_gzip_limited(&cur, max_out)?,
-                "deflate" => decode_deflate_limited(&cur, max_out)?,
-                "br" => decode_brotli_limited(&cur, max_out)?,
-                other => {
-                    return Err(HttpError::DecodeBody(format!(
-                        "unsupported content-encoding: {}",
-                        other
-                    )));
-                }
-            };
+    #[cfg(any(feature = "gzip", feature = "brotli"))]
+    {
+        let body_vec = body.to_vec();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut cur = body_vec;
+
+            for enc in encs.into_iter().rev() {
+                cur = match enc.as_str() {
+                    #[cfg(feature = "gzip")]
+                    "gzip" => decode_gzip_limited(&cur, max_out)?,
+                    #[cfg(feature = "gzip")]
+                    "deflate" => decode_deflate_limited(&cur, max_out)?,
+                    #[cfg(feature = "brotli")]
+                    "br" => decode_brotli_limited(&cur, max_out)?,
+                    other => {
+                        return Err(HttpError::DecodeBody(format!(
+                            "unsupported content-encoding: {other}"
+                        )));
+                    }
+                };
+            }
+
+            Ok::<Vec<u8>, HttpError>(cur)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(v)) => Ok(Bytes::from(v)),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(HttpError::DecodeBody(format!("decoder task failed: {e}"))),
         }
-
-        Ok::<Vec<u8>, HttpError>(cur)
-    })
-    .await;
-
-    match res {
-        Ok(Ok(v)) => Ok(Bytes::from(v)),
-        Ok(Err(e)) => Err(e),
-        Err(e) => Err(HttpError::DecodeBody(format!("decoder task failed: {}", e))),
     }
 }
 
+#[cfg(feature = "gzip")]
 fn decode_gzip_limited(input: &[u8], max_out: usize) -> Result<Vec<u8>, HttpError> {
     use flate2::read::GzDecoder;
     let mut dec = GzDecoder::new(input);
     read_to_end_limited(&mut dec, max_out)
 }
 
+#[cfg(feature = "gzip")]
 fn decode_deflate_limited(input: &[u8], max_out: usize) -> Result<Vec<u8>, HttpError> {
     use flate2::read::{DeflateDecoder, ZlibDecoder};
 
@@ -386,12 +456,14 @@ fn decode_deflate_limited(input: &[u8], max_out: usize) -> Result<Vec<u8>, HttpE
     }
 }
 
+#[cfg(feature = "brotli")]
 fn decode_brotli_limited(input: &[u8], max_out: usize) -> Result<Vec<u8>, HttpError> {
     use brotli::Decompressor;
     let mut dec = Decompressor::new(input, 4096);
     read_to_end_limited(&mut dec, max_out)
 }
 
+#[cfg(any(feature = "gzip", feature = "brotli"))]
 fn read_to_end_limited<R: std::io::Read>(r: &mut R, max_out: usize) -> Result<Vec<u8>, HttpError> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -442,4 +514,177 @@ fn platform_tls_config() -> Result<rustls::ClientConfig, HttpError> {
         .with_no_client_auth();
 
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_error_implements_standard_traits() {
+        fn assert_error<T: Error + Send + Sync + 'static>() {}
+        assert_error::<HttpError>();
+
+        let io_err = HttpError::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        ));
+        assert!(io_err.source().is_some());
+        assert!(io_err.to_string().contains("io error"));
+
+        assert!(HttpError::Timeout.source().is_none());
+        assert_eq!(HttpError::Timeout.to_string(), "timeout");
+        assert_eq!(
+            HttpError::BodyTooLarge { limit_bytes: 128 }.to_string(),
+            "response body too large (limit 128 bytes)"
+        );
+    }
+
+    #[test]
+    fn uri_validation_and_host_scoping() {
+        let client = HttpClient::new_https("api.example.com").unwrap();
+        assert_eq!(client.host(), "api.example.com");
+        assert_eq!(
+            client.uri("/v1/ping?ok=1").unwrap().to_string(),
+            "https://api.example.com/v1/ping?ok=1"
+        );
+        assert!(matches!(
+            client.uri("v1/ping"),
+            Err(HttpError::InvalidUri(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn decode_content_identity_and_unsupported() {
+        let headers = HeaderMap::new();
+        let empty = decode_content(&headers, Bytes::new(), 1024).await.unwrap();
+        assert!(empty.is_empty());
+
+        let mut id_headers = HeaderMap::new();
+        id_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        let raw = Bytes::from_static(b"plain");
+        assert_eq!(
+            decode_content(&id_headers, raw.clone(), 1024)
+                .await
+                .unwrap(),
+            raw
+        );
+
+        let mut zstd_headers = HeaderMap::new();
+        zstd_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        assert!(matches!(
+            decode_content(&zstd_headers, raw, 1024).await,
+            Err(HttpError::DecodeBody(_))
+        ));
+    }
+
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn decode_content_gzip_deflate_and_size_cap() {
+        use flate2::Compression;
+        use flate2::write::{GzEncoder, ZlibEncoder};
+        use std::io::Write;
+
+        let payload = b"hello gzip and deflate world!";
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(payload).unwrap();
+        let gz_bytes = Bytes::from(gz.finish().unwrap());
+
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(
+            decode_content(&gz_headers, gz_bytes.clone(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            payload
+        );
+        assert!(matches!(
+            decode_content(&gz_headers, gz_bytes, 4).await,
+            Err(HttpError::BodyTooLarge { limit_bytes: 4 })
+        ));
+
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(payload).unwrap();
+        let zlib_bytes = Bytes::from(zlib.finish().unwrap());
+
+        let mut deflate_headers = HeaderMap::new();
+        deflate_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("deflate"));
+        assert_eq!(
+            decode_content(&deflate_headers, zlib_bytes, 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            payload
+        );
+    }
+
+    #[cfg(feature = "brotli")]
+    #[tokio::test]
+    async fn decode_content_brotli_and_size_cap() {
+        use std::io::Write;
+
+        let payload = b"hello brotli world!";
+        let mut compressed = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 4, 22);
+            writer.write_all(payload).unwrap();
+        }
+        let br_bytes = Bytes::from(compressed);
+
+        let mut br_headers = HeaderMap::new();
+        br_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+        assert_eq!(
+            decode_content(&br_headers, br_bytes.clone(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            payload
+        );
+        assert!(matches!(
+            decode_content(&br_headers, br_bytes, 4).await,
+            Err(HttpError::BodyTooLarge { limit_bytes: 4 })
+        ));
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn request_json_sets_content_type_and_body() {
+        #[derive(serde::Serialize)]
+        struct Body {
+            ok: bool,
+        }
+
+        let req = HttpRequest::json(Method::POST, "/v1/test", HeaderMap::new(), &Body { ok: true })
+            .unwrap();
+        assert_eq!(
+            req.headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(req.body.as_ref(), br#"{"ok":true}"#);
+    }
+
+    #[cfg(feature = "form")]
+    #[test]
+    fn request_form_urlencoded_sets_content_type_and_body() {
+        #[derive(serde::Serialize)]
+        struct Form {
+            a: &'static str,
+            b: u8,
+        }
+
+        let req = HttpRequest::form_urlencoded(
+            Method::POST,
+            "/v1/form",
+            HeaderMap::new(),
+            &Form { a: "hi", b: 2 },
+        )
+        .unwrap();
+        assert_eq!(
+            req.headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/x-www-form-urlencoded"
+        );
+        assert_eq!(req.body.as_ref(), b"a=hi&b=2");
+    }
 }

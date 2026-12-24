@@ -19,7 +19,7 @@ block for API wrappers and HTTP integrations.
 - **Automatic content decoding** for `gzip`, `deflate`, and `br` (Brotli)
 - **Sensible default headers**: adds `Accept-Encoding: gzip, deflate, br` and `User-Agent: reqkit/<version>` when not supplied by the caller
 - **No automatic retries**: retry/backoff policy stays in your application layer
-- **Typed request/response helpers** for JSON, URL-encoded forms, and JSON5
+- **Lean dependency footprint**: No `thiserror` or `tokio`/`serde` proc-macros in library builds; compression and serialization helpers are feature-gated
 
 ## Installation
 
@@ -27,8 +27,15 @@ Add `reqkit` (and `tokio`) to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-reqkit = "0.1.5"
+reqkit = "0.2.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+For a minimal core build without optional compression or serialization helpers:
+
+```toml
+[dependencies]
+reqkit = { version = "0.2.0", default-features = false }
 ```
 
 Or run:
@@ -45,6 +52,8 @@ cargo add reqkit tokio --features tokio/macros,tokio/rt-multi-thread
 | :--- | :--- | :--- |
 | `json` | Yes | Enables `HttpRequest::json`, `HttpClient::send_json`, and `HttpClient::send_json_ok` |
 | `form` | Yes | Enables `HttpRequest::form_urlencoded` |
+| `gzip` | Yes | Enables `gzip` and `deflate` response decoding (`flate2`) |
+| `brotli` | Yes | Enables `br` (Brotli) response decoding (`brotli`) |
 | `json5` | No | Enables `HttpClient::send_json5` and `HttpClient::send_json5_ok` |
 
 ## Quick Start
