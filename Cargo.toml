@@ -15,7 +15,7 @@ rust-version = "1.85"
 path = "source/lib.rs"
 
 [features]
-default = ["json", "form", "gzip", "brotli"]
+default = ["json", "gzip"]
 
 json = ["dep:serde", "dep:serde_json"]
 json5 = ["dep:serde", "dep:json5"]

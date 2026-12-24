@@ -70,7 +70,7 @@ impl<'a> HttpRequest<'a> {
 
     /// Convenience constructor for `application/x-www-form-urlencoded`.
     ///
-    /// Requires crate feature: `form` (enabled by default).
+    /// Requires crate feature: `form`.
     #[cfg(feature = "form")]
     pub fn form_urlencoded<T: Serialize>(
         method: Method,

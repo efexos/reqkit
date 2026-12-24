@@ -17,7 +17,7 @@ block for API wrappers and HTTP integrations.
 - **Single IO timeout** (default 60s) covering request send, response headers, and full body download
 - **Double body size caps** (default 50 MB / `HttpClient::DEFAULT_MAX_BODY_BYTES`) enforced on both the compressed download stream and the decoded output
 - **Automatic content decoding** for `gzip`, `deflate`, and `br` (Brotli)
-- **Sensible default headers**: adds `Accept-Encoding: gzip, deflate, br` and `User-Agent: reqkit/<version>` when not supplied by the caller
+- **Sensible default headers**: adds `Accept-Encoding` for enabled compression features (`gzip, deflate` by default; `+ br` with `brotli`) and `User-Agent: reqkit/<version>` when not supplied by the caller
 - **No automatic retries**: retry/backoff policy stays in your application layer
 - **Lean dependency footprint**: No `thiserror` or `tokio`/`serde` proc-macros in library builds; compression and serialization helpers are feature-gated
 
@@ -51,9 +51,9 @@ cargo add reqkit tokio --features tokio/macros,tokio/rt-multi-thread
 | Feature | Default | Description |
 | :--- | :--- | :--- |
 | `json` | Yes | Enables `HttpRequest::json`, `HttpClient::send_json`, and `HttpClient::send_json_ok` |
-| `form` | Yes | Enables `HttpRequest::form_urlencoded` |
 | `gzip` | Yes | Enables `gzip` and `deflate` response decoding (`flate2`) |
-| `brotli` | Yes | Enables `br` (Brotli) response decoding (`brotli`) |
+| `form` | No | Enables `HttpRequest::form_urlencoded` |
+| `brotli` | No | Enables `br` (Brotli) response decoding (`brotli`) |
 | `json5` | No | Enables `HttpClient::send_json5` and `HttpClient::send_json5_ok` |
 
 ## Quick Start
@@ -111,7 +111,7 @@ async fn main() -> Result<(), HttpError> {
 }
 ```
 
-### Sending URL-encoded form data
+### Sending URL-encoded form data *(requires `form` feature)*
 
 ```rust
 use reqkit::{HeaderMap, HttpClient, HttpError, HttpRequest, Method};

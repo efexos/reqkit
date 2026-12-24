@@ -33,9 +33,9 @@
 //!
 //! ## Feature flags
 //! - `json` (default): enables JSON request bodies and JSON decode helpers
-//! - `form` (default): enables x-www-form-urlencoded request bodies
 //! - `gzip` (default): enables `gzip` and `deflate` content decoding
-//! - `brotli` (default): enables `br` (Brotli) content decoding
+//! - `form`: enables x-www-form-urlencoded request bodies
+//! - `brotli`: enables `br` (Brotli) content decoding
 //! - `json5`: enables JSON5 decode helpers
 //!
 //! ## Notes
@@ -252,7 +252,7 @@ impl HttpClient {
     /// Low-level request helper returning raw bytes.
     ///
     /// Hardening:
-    /// - Adds `Accept-Encoding: gzip, deflate, br` if not present
+    /// - Adds `Accept-Encoding` for enabled compression features if not present
     /// - Adds a default `User-Agent` if not present
     /// - Caps download to `max_body_bytes`
     ///
